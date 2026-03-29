@@ -1,0 +1,14 @@
+steps:
+- task: Bash@3
+  displayName: Verify Tools
+  inputs:
+    targetType: 'inline'
+    script: |
+        set -euo pipefail
+        echo "Installed versions:"
+        aws --version
+        kubectl version --client=true
+        helm version
+        trivy --version
+        cosign version
+

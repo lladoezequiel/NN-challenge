@@ -1,0 +1,30 @@
+trigger:
+  - main  # Se dispara cada vez que hagas push a la rama main de Azure
+
+pool:
+  name: Default
+  demands:
+    - Agent.Name -equals insure-agent
+
+variables:
+  - group: ClonePat
+
+steps:
+- checkout: self
+  persistCredentials: true
+  clean: true
+  fetchDepth: 0 # Trae todo el historial para el mirror
+
+- script: |
+    # # 1. Configurar identidad (opcional pero recomendado)
+    # git config --global user.email "azure-pipelines@dev.azure.com"
+    # git config --global user.name "Azure Pipelines"
+
+    # 2. Añadir el remoto de GitHub usando la variable secreta
+    # REEMPLAZA: usuario/repo-destino.git por el tuyo
+    git remote add target https://$(pat)@github.com/lladoezequiel/NN-challenge.git
+
+    # 3. Hacer el Push Mirror
+    # Esto sube todas las ramas, tags y el historial completo
+    git push --mirror target
+  displayName: 'Sincronizar Azure Repo a GitHub Public'

@@ -1,0 +1,749 @@
+trigger:
+  branches:
+    include:
+      - develop
+      - main
+
+pr:
+  branches:
+    include:
+      - develop
+      - main
+
+pool:
+  name: Default
+  demands:
+    - Agent.Name -equals insure-agent
+
+variables:
+  - group: aws-secrets
+  - group: aws-config
+  - group: cosign-secrets
+  - name: IMAGE_NAME
+    value: springboot-secure-app
+  - name: MAVEN_OPTS
+    value: '-Dmaven.repo.local=$(Pipeline.Workspace)/.m2/repository'
+  - name: ECR_REGISTRY
+    value: $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com
+  - name: FULL_IMAGE_REPO
+    value: $(ECR_REGISTRY)/$(ECR_REPOSITORY)
+
+stages:
+
+  - stage: Verify_Tools
+    displayName: Verify Tools
+    jobs:
+      - job: VerifyTools  
+        steps:
+          - template: templates/verify-tools.yml
+ 
+  - stage: Build_Scan_Sign
+    displayName: Build, Scan, Push and Sign
+    jobs:
+      - job: BuildScanSign
+        displayName: Build, Scan, Push and Sign
+        steps:
+          - task: Bash@3
+            displayName: Build Spring Boot JAR
+            inputs:
+              targetType: inline
+              script: |
+                set -euo pipefail
+                cd springboot-secure-app/
+                mvn -B clean package -DskipTests
+
+          - task: Bash@3
+            displayName: Build Docker image
+            env:
+              BUILD_SOURCEVERSION: $(Build.SourceVersion)
+              BUILD_BUILDID: $(Build.BuildId)
+            inputs:
+              targetType: inline
+              script: |
+                set -euo pipefail
+
+                # Use a temporary Docker config to avoid issues with credential helpers in the build agent environment
+
+                export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                mkdir -p "$DOCKER_CONFIG"
+                echo '{}' > "$DOCKER_CONFIG/config.json"             
+
+                IMAGE_TAG="${BUILD_SOURCEVERSION}"
+                IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+                IMAGE_REF="${IMAGE_REPO}:${IMAGE_TAG}"
+
+                echo "Building image ${IMAGE_REF}"
+                
+                cd springboot-secure-app/
+
+                docker build -t "${IMAGE_REF}" .
+          - task: Bash@3
+            displayName: Scan 
+            env:
+              IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "Scanning image with Trivy (CRITICAL only)"
+                trivy image \
+                  --severity CRITICAL \
+                  --ignore-unfixed \
+                  --exit-code 1 \
+                  --no-progress \
+                  "${IMAGE_REF}"
+
+          - task: Bash@3
+            displayName: push to ECR
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+              ECR_REGISTRY: $(ECR_REGISTRY)
+              ECR_REPOSITORY: $(ECR_REPOSITORY)
+              IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+            inputs:
+              targetType: 'inline'
+              script: |
+
+                set -euo pipefail
+
+                export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                mkdir -p "$DOCKER_CONFIG"
+                echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                echo "Using region: ${AWS_DEFAULT_REGION}"
+                echo "Registry: ${ECR_REGISTRY}"
+                aws sts get-caller-identity
+                ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                if [ -z "$ECR_PASSWORD" ]; then
+                    echo "Failed to get ECR password"
+                    exit 1
+                fi
+
+                echo "Logging into ECR..."
+                echo "$ECR_PASSWORD" | docker login \
+                    --username AWS \
+                    --password-stdin "${ECR_REGISTRY}"
+
+                echo "ECR login successful"
+
+                echo "Pushing image ${IMAGE_REF}"
+                docker push "${IMAGE_REF}"
+
+          - task: Bash@3
+            displayName: Sign image with Cosign
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+              ECR_REGISTRY: $(ECR_REGISTRY)
+              ECR_REPOSITORY: $(ECR_REPOSITORY)
+              COSIGN_PRIVATE_KEY: $(COSIGN_PRIVATE_KEY)
+              COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+              IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+            inputs:  
+              targetType: inline
+              script: |
+                set -euo pipefail
+
+                export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                mkdir -p "$DOCKER_CONFIG"
+                echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                echo "Using region: ${AWS_DEFAULT_REGION}"
+                echo "Registry: ${ECR_REGISTRY}"
+                aws sts get-caller-identity
+                ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                if [ -z "$ECR_PASSWORD" ]; then
+                  echo "Failed to get ECR password"
+                  exit 1
+                fi
+
+                echo "Logging into ECR..."
+                echo "$ECR_PASSWORD" | docker login \
+                  --username AWS \
+                  --password-stdin "${ECR_REGISTRY}"
+
+                echo "ECR login successful"
+
+                export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+
+                IMAGE_TAG="${BUILD_SOURCEVERSION}"
+                IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+                IMAGE_REF="${IMAGE_REPO}:${IMAGE_TAG}"
+
+                TMP_KEY_FILE=$(mktemp)
+                trap 'rm -f "$TMP_KEY_FILE"' EXIT
+
+                printf '%s' "${COSIGN_PRIVATE_KEY}" > "${TMP_KEY_FILE}"
+                chmod 600 "${TMP_KEY_FILE}"
+
+                cosign sign \
+                  --yes \
+                  --key "${TMP_KEY_FILE}" \
+                  "${IMAGE_REF}"
+
+          - task: Bash@3
+            displayName: Export image metadata
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+            inputs:
+              targetType: inline
+              script: |
+                set -euo pipefail
+
+                IMAGE_TAG="$(Build.SourceVersion)"
+                IMAGE_REPO="$(FULL_IMAGE_REPO)"
+                IMAGE_DIGEST=$(aws ecr describe-images \
+                  --repository-name "$(ECR_REPOSITORY)" \
+                  --image-ids imageTag="${IMAGE_TAG}" \
+                  --region "$(AWS_REGION)" \
+                  --query 'imageDetails[0].imageDigest' \
+                  --output text)
+
+                mkdir -p $(Pipeline.Workspace)/metadata
+
+                cat > $(Pipeline.Workspace)/metadata/image-metadata.env <<EOF
+                IMAGE_REPO=${IMAGE_REPO}
+                IMAGE_TAG=${IMAGE_TAG}
+                IMAGE_DIGEST=${IMAGE_DIGEST}
+                FULL_IMAGE_BY_DIGEST=${IMAGE_REPO}@${IMAGE_DIGEST}
+                EOF
+
+                cat $(Pipeline.Workspace)/metadata/image-metadata.env
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish image metadata
+            inputs:
+              targetPath: $(Pipeline.Workspace)/metadata
+              artifact: image-metadata
+
+  - stage: Deploy_Dev
+    displayName: Deploy to Dev
+    dependsOn: Build_Scan_Sign
+    condition: succeeded()
+    jobs:
+      - deployment: DeployDev
+        displayName: Deploy to Dev
+        environment: dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - template: templates/verify-tools.yml
+                
+                # Download image metadata for use in verification and deployment steps
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download image metadata
+                  inputs:
+                    artifact: image-metadata
+                    path: $(Pipeline.Workspace)/metadata
+
+                # Verify signature in dev before deploying
+
+                - task: Bash@3
+                  displayName: Verify signature in Dev
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    AWS_DEFAULT_REGION: $(AWS_REGION)
+                    ECR_REGISTRY: $(ECR_REGISTRY)
+                    ECR_REPOSITORY: $(ECR_REPOSITORY)
+                    COSIGN_PUBLIC_KEY: $(COSIGN_PUBLIC_KEY)
+                    COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+                    IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+                      echo "Starting image verification..."
+
+                      # validate required variables
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                      mkdir -p "$DOCKER_CONFIG"
+                      echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                      echo "Using region: ${AWS_DEFAULT_REGION}"
+                      echo "Registry: ${ECR_REGISTRY}"
+                      aws sts get-caller-identity
+                      ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                      if [ -z "$ECR_PASSWORD" ]; then
+                        echo "Failed to get ECR password"
+                        exit 1
+                      fi
+
+                      echo "Logging into ECR..."
+                      echo "$ECR_PASSWORD" | docker login \
+                        --username AWS \
+                        --password-stdin "${ECR_REGISTRY}"
+
+                      echo "ECR login successful"
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+
+                      IMAGE_TAG="${BUILD_SOURCEVERSION}"
+                      IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+                      IMAGE_REF="${IMAGE_REPO}:${IMAGE_TAG}"
+
+                      # Validate required variables
+
+                      : "${COSIGN_PUBLIC_KEY:?COSIGN_PUBLIC_KEY is required}"
+                      : "${IMAGE_REF:?IMAGE_REF is required}"
+
+                      # Create temporary file for the public key
+                      TMP_PUB_KEY=$(mktemp)
+                      trap 'rm -f "$TMP_PUB_KEY"' EXIT
+
+                      printf '%s' "${COSIGN_PUBLIC_KEY}" > "${TMP_PUB_KEY}"
+                      chmod 600 "${TMP_PUB_KEY}"
+
+                      echo "Verifying image: ${IMAGE_REF}"
+
+                      # Verification with Cosign
+                      cosign verify \
+                        --key "${TMP_PUB_KEY}" \
+                        "${IMAGE_REF}"
+
+                      echo "Image verification successful ✅"
+                    arguments: dev
+
+                - task: Bash@3
+                  displayName: Deploy Helm to Dev
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    AWS_DEFAULT_REGION: $(AWS_REGION)
+                    EKS_CLUSTER_NAME: $(EKS_CLUSTER_NAME)
+                    K8S_NAMESPACE: $(K8S_NAMESPACE)
+                    HELM_RELEASE_NAME: $(HELM_RELEASE_NAME)
+                    PIPELINE_WORKSPACE: $(Pipeline.Workspace)
+                    ECR_REGISTRY: $(ECR_REGISTRY)
+                    ECR_REPOSITORY: $(ECR_REPOSITORY)
+                    IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+
+                      echo "Loading image metadata..."
+                      source "${PIPELINE_WORKSPACE}/metadata/image-metadata.env"
+
+                      echo "Updating kubeconfig for EKS cluster ${EKS_CLUSTER_NAME}..."
+                      aws eks update-kubeconfig \
+                        --region "${AWS_DEFAULT_REGION}" \
+                        --name "${EKS_CLUSTER_NAME}"
+
+                      echo "Ensuring namespace exists..."
+                      kubectl get namespace "${K8S_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${K8S_NAMESPACE}"
+
+                      echo "Deploying Helm release ${HELM_RELEASE_NAME} to dev..."
+
+                      IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+
+                      IMAGE_TAG="$(Build.SourceVersion)"
+                      IMAGE_REPO="$(FULL_IMAGE_REPO)"
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                      mkdir -p "$DOCKER_CONFIG"
+                      echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                      echo "Using region: ${AWS_DEFAULT_REGION}"
+                      echo "Registry: ${ECR_REGISTRY}"
+                      aws sts get-caller-identity
+                      ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                      if [ -z "$ECR_PASSWORD" ]; then
+                        echo "Failed to get ECR password"
+                        exit 1
+                      fi
+
+                      echo "Logging into ECR..."
+                      echo "$ECR_PASSWORD" | docker login \
+                        --username AWS \
+                        --password-stdin "${ECR_REGISTRY}"
+
+                      echo "ECR login successful"
+
+                      IMAGE_DIGEST=$(aws ecr describe-images \
+                        --repository-name "$(ECR_REPOSITORY)" \
+                        --image-ids imageTag="${IMAGE_TAG}" \
+                        --region "$(AWS_REGION)" \
+                        --query 'imageDetails[0].imageDigest' \
+                        --output text)
+
+                      IMAGE_DIGEST=${IMAGE_DIGEST}
+
+                      helm upgrade --install "${HELM_RELEASE_NAME}" springboot-secure-app/helm/insurance-app \
+                        --namespace "${K8S_NAMESPACE}" \
+                        -f springboot-secure-app/helm/insurance-app/values-dev.yaml \
+                        --set image.repository="${IMAGE_REPO}" \
+                        --set image.digest="${IMAGE_DIGEST}" \
+                        --set image.tag="" \
+                        --wait \
+                        --timeout 5m
+
+                      echo "Checking rollout..."
+                      kubectl rollout status deployment/"${HELM_RELEASE_NAME}" -n "${K8S_NAMESPACE}" --timeout=300s
+
+                      echo "Dev deployment completed successfully"
+
+  - stage: Deploy_Staging
+    displayName: Deploy to Staging
+    dependsOn: Deploy_Dev
+    condition: succeeded()
+    jobs:
+      - deployment: DeployStaging
+        displayName: Deploy to Staging
+        environment: staging
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - template: templates/verify-tools.yml
+
+# Download image metadata for use in verification and deployment steps
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download image metadata
+                  inputs:
+                    artifact: image-metadata
+                    path: $(Pipeline.Workspace)/metadata
+
+# Verify signature in staging before deploying
+
+                - task: Bash@3
+                  displayName: Verify signature in Staging
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    AWS_DEFAULT_REGION: $(AWS_REGION)
+                    ECR_REGISTRY: $(ECR_REGISTRY)
+                    ECR_REPOSITORY: $(ECR_REPOSITORY)
+                    COSIGN_PUBLIC_KEY: $(COSIGN_PUBLIC_KEY)
+                    COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+                    IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+                      echo "Starting image verification..."
+
+                      # validate required variables
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                      mkdir -p "$DOCKER_CONFIG"
+                      echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                      echo "Using region: ${AWS_DEFAULT_REGION}"
+                      echo "Registry: ${ECR_REGISTRY}"
+                      aws sts get-caller-identity
+                      ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                      if [ -z "$ECR_PASSWORD" ]; then
+                        echo "Failed to get ECR password"
+                        exit 1
+                      fi
+
+                      echo "Logging into ECR..."
+                      echo "$ECR_PASSWORD" | docker login \
+                        --username AWS \
+                        --password-stdin "${ECR_REGISTRY}"
+
+                      echo "ECR login successful"
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+
+                      IMAGE_TAG="${BUILD_SOURCEVERSION}"
+                      IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+                      IMAGE_REF="${IMAGE_REPO}:${IMAGE_TAG}"
+
+                      # Validate required variables
+
+                      : "${COSIGN_PUBLIC_KEY:?COSIGN_PUBLIC_KEY is required}"
+                      : "${IMAGE_REF:?IMAGE_REF is required}"
+
+                      # Create temporary file for the public key
+                      TMP_PUB_KEY=$(mktemp)
+                      trap 'rm -f "$TMP_PUB_KEY"' EXIT
+
+                      printf '%s' "${COSIGN_PUBLIC_KEY}" > "${TMP_PUB_KEY}"
+                      chmod 600 "${TMP_PUB_KEY}"
+
+                      echo "Verifying image: ${IMAGE_REF}"
+
+                      # Verification with Cosign
+                      cosign verify \
+                        --key "${TMP_PUB_KEY}" \
+                        "${IMAGE_REF}"
+
+                      echo "Image verification successful ✅"
+                    arguments: staging
+
+                - task: Bash@3
+                  displayName: Deploy Helm to Staging
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    AWS_DEFAULT_REGION: $(AWS_REGION)
+                    EKS_CLUSTER_NAME: $(EKS_CLUSTER_NAME)
+                    K8S_NAMESPACE: $(K8S_NAMESPACE)
+                    HELM_RELEASE_NAME: $(HELM_RELEASE_NAME)
+                    PIPELINE_WORKSPACE: $(Pipeline.Workspace)
+                    ECR_REGISTRY: $(ECR_REGISTRY)
+                    ECR_REPOSITORY: $(ECR_REPOSITORY)
+                    IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+
+                      echo "Loading image metadata..."
+                      source "${PIPELINE_WORKSPACE}/metadata/image-metadata.env"
+
+                      echo "Updating kubeconfig for EKS cluster ${EKS_CLUSTER_NAME}..."
+                      aws eks update-kubeconfig \
+                        --region "${AWS_DEFAULT_REGION}" \
+                        --name "${EKS_CLUSTER_NAME}"
+
+                      echo "Ensuring namespace exists..."
+                      kubectl get namespace "${K8S_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${K8S_NAMESPACE}"
+
+                      echo "Deploying Helm release ${HELM_RELEASE_NAME} to dev..."
+
+                      IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+
+                      IMAGE_TAG="$(Build.SourceVersion)"
+                      IMAGE_REPO="$(FULL_IMAGE_REPO)"
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                      mkdir -p "$DOCKER_CONFIG"
+                      echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                      echo "Using region: ${AWS_DEFAULT_REGION}"
+                      echo "Registry: ${ECR_REGISTRY}"
+                      aws sts get-caller-identity
+                      ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                      if [ -z "$ECR_PASSWORD" ]; then
+                        echo "Failed to get ECR password"
+                        exit 1
+                      fi
+
+                      echo "Logging into ECR..."
+                      echo "$ECR_PASSWORD" | docker login \
+                        --username AWS \
+                        --password-stdin "${ECR_REGISTRY}"
+
+                      echo "ECR login successful"
+
+                      IMAGE_DIGEST=$(aws ecr describe-images \
+                        --repository-name "$(ECR_REPOSITORY)" \
+                        --image-ids imageTag="${IMAGE_TAG}" \
+                        --region "$(AWS_REGION)" \
+                        --query 'imageDetails[0].imageDigest' \
+                        --output text)
+
+                      IMAGE_DIGEST=${IMAGE_DIGEST}
+
+                      helm upgrade --install "${HELM_RELEASE_NAME}" springboot-secure-app/helm/insurance-app \
+                        --namespace "${K8S_NAMESPACE}" \
+                        -f springboot-secure-app/helm/insurance-app/values-staging.yaml \
+                        --set image.repository="${IMAGE_REPO}" \
+                        --set image.digest="${IMAGE_DIGEST}" \
+                        --set image.tag="" \
+                        --wait \
+                        --timeout 5m
+
+                      echo "Checking rollout..."
+                      kubectl rollout status deployment/"${HELM_RELEASE_NAME}" -n "${K8S_NAMESPACE}" --timeout=300s
+
+                      echo "Staging deployment completed successfully"
+                    arguments: staging
+
+  - stage: Deploy_Prod
+    displayName: Deploy to Prod
+    dependsOn: Deploy_Staging
+    condition: succeeded()
+    jobs:
+      - deployment: DeployProd
+        displayName: Deploy to Prod
+        environment: prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+# Verify tools are available
+
+                - template: templates/verify-tools.yml
+
+# Download image metadata for use in verification and deployment steps      
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download image metadata
+                  inputs:
+                    artifact: image-metadata
+                    path: $(Pipeline.Workspace)/metadata
+
+# Verify signature in prod before deploying
+
+                - task: Bash@3
+                  displayName: Verify signature in Prod
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    AWS_DEFAULT_REGION: $(AWS_REGION)
+                    ECR_REGISTRY: $(ECR_REGISTRY)
+                    ECR_REPOSITORY: $(ECR_REPOSITORY)
+                    COSIGN_PUBLIC_KEY: $(COSIGN_PUBLIC_KEY)
+                    COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+                    IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+                      echo "Starting image verification..."
+
+                      # validate required variables
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                      mkdir -p "$DOCKER_CONFIG"
+                      echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                      echo "Using region: ${AWS_DEFAULT_REGION}"
+                      echo "Registry: ${ECR_REGISTRY}"
+                      aws sts get-caller-identity
+                      ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                      if [ -z "$ECR_PASSWORD" ]; then
+                        echo "Failed to get ECR password"
+                        exit 1
+                      fi
+
+                      echo "Logging into ECR..."
+                      echo "$ECR_PASSWORD" | docker login \
+                        --username AWS \
+                        --password-stdin "${ECR_REGISTRY}"
+
+                      echo "ECR login successful"
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+
+                      IMAGE_TAG="${BUILD_SOURCEVERSION}"
+                      IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+                      IMAGE_REF="${IMAGE_REPO}:${IMAGE_TAG}"
+
+                      # Validate required variables
+
+                      : "${COSIGN_PUBLIC_KEY:?COSIGN_PUBLIC_KEY is required}"
+                      : "${IMAGE_REF:?IMAGE_REF is required}"
+
+                      # Create temporary file for the public key
+                      TMP_PUB_KEY=$(mktemp)
+                      trap 'rm -f "$TMP_PUB_KEY"' EXIT
+
+                      printf '%s' "${COSIGN_PUBLIC_KEY}" > "${TMP_PUB_KEY}"
+                      chmod 600 "${TMP_PUB_KEY}"
+
+                      echo "Verifying image: ${IMAGE_REF}"
+
+                      # Verification with Cosign
+                      cosign verify \
+                        --key "${TMP_PUB_KEY}" \
+                        "${IMAGE_REF}"
+
+                      echo "Image verification successful ✅"
+                    arguments: prod
+
+# Deploy to prod if verification succeeds
+
+                - task: Bash@3
+                  displayName: Deploy Helm to Prod
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    AWS_DEFAULT_REGION: $(AWS_REGION)
+                    EKS_CLUSTER_NAME: $(EKS_CLUSTER_NAME)
+                    K8S_NAMESPACE: $(K8S_NAMESPACE)
+                    HELM_RELEASE_NAME: $(HELM_RELEASE_NAME)
+                    PIPELINE_WORKSPACE: $(Pipeline.Workspace)
+                    ECR_REGISTRY: $(ECR_REGISTRY)
+                    ECR_REPOSITORY: $(ECR_REPOSITORY)
+                    IMAGE_REF: $(FULL_IMAGE_REPO):$(Build.SourceVersion)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+
+                      echo "Loading image metadata..."
+                      source "${PIPELINE_WORKSPACE}/metadata/image-metadata.env"
+
+                      echo "Updating kubeconfig for EKS cluster ${EKS_CLUSTER_NAME}..."
+                      aws eks update-kubeconfig \
+                        --region "${AWS_DEFAULT_REGION}" \
+                        --name "${EKS_CLUSTER_NAME}"
+
+                      echo "Ensuring namespace exists..."
+                      kubectl get namespace "${K8S_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${K8S_NAMESPACE}"
+
+                      echo "Deploying Helm release ${HELM_RELEASE_NAME} to dev..."
+
+                      IMAGE_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+
+                      IMAGE_TAG="$(Build.SourceVersion)"
+                      IMAGE_REPO="$(FULL_IMAGE_REPO)"
+
+                      export DOCKER_CONFIG="$(Agent.TempDirectory)/.docker"
+                      mkdir -p "$DOCKER_CONFIG"
+                      echo '{}' > "$DOCKER_CONFIG/config.json"
+
+                      echo "Using region: ${AWS_DEFAULT_REGION}"
+                      echo "Registry: ${ECR_REGISTRY}"
+                      aws sts get-caller-identity
+                      ECR_PASSWORD=$(aws ecr get-login-password --region "${AWS_DEFAULT_REGION}")
+
+                      if [ -z "$ECR_PASSWORD" ]; then
+                        echo "Failed to get ECR password"
+                        exit 1
+                      fi
+
+                      echo "Logging into ECR..."
+                      echo "$ECR_PASSWORD" | docker login \
+                        --username AWS \
+                        --password-stdin "${ECR_REGISTRY}"
+
+                      echo "ECR login successful"
+
+                      IMAGE_DIGEST=$(aws ecr describe-images \
+                        --repository-name "$(ECR_REPOSITORY)" \
+                        --image-ids imageTag="${IMAGE_TAG}" \
+                        --region "$(AWS_REGION)" \
+                        --query 'imageDetails[0].imageDigest' \
+                        --output text)
+
+                      IMAGE_DIGEST=${IMAGE_DIGEST}
+
+                      helm upgrade --install "${HELM_RELEASE_NAME}" springboot-secure-app/helm/insurance-app \
+                        --namespace "${K8S_NAMESPACE}" \
+                        -f springboot-secure-app/helm/insurance-app/values-prod.yaml \
+                        --set image.repository="${IMAGE_REPO}" \
+                        --set image.digest="${IMAGE_DIGEST}" \
+                        --set image.tag="" \
+                        --wait \
+                        --timeout 5m
+
+                      echo "Checking rollout..."
+                      kubectl rollout status deployment/"${HELM_RELEASE_NAME}" -n "${K8S_NAMESPACE}" --timeout=300s
+
+                      echo "Prod deployment completed successfully"
+                    arguments: prod

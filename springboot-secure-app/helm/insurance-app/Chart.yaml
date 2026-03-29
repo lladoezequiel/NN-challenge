@@ -1,0 +1,6 @@
+apiVersion: v2
+name: insurance-app
+description: Helm chart for the insurance secure delivery demo application
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
